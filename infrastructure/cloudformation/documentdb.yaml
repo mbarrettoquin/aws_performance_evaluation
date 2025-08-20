@@ -1,0 +1,209 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'DocumentDB cluster for AWS Performance Evaluation Framework'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Description: Name of the project (used for resource naming)
+    Default: aws-perf-eval
+  
+  MasterUsername:
+    Type: String
+    Description: Master username for DocumentDB cluster
+    Default: perftest
+    NoEcho: false
+    
+  MasterUserPassword:
+    Type: String
+    Description: Master password for DocumentDB cluster
+    NoEcho: true
+    MinLength: 8
+    MaxLength: 128
+    ConstraintDescription: Must be at least 8 characters
+
+Resources:
+  # DocumentDB Subnet Group
+  DocumentDBSubnetGroup:
+    Type: AWS::DocDB::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub "${ProjectName}-docdb-subnet-group"
+      DBSubnetGroupDescription: Subnet group for DocumentDB cluster
+      SubnetIds:
+        - Fn::ImportValue: !Sub "${ProjectName}-Private-Subnet-1"
+        - Fn::ImportValue: !Sub "${ProjectName}-Private-Subnet-2"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-docdb-subnet-group"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # Security Group for DocumentDB
+  DocumentDBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for DocumentDB cluster
+      VpcId:
+        Fn::ImportValue: !Sub "${ProjectName}-VPC-ID"
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 27017
+          ToPort: 27017
+          SourceSecurityGroupId:
+            Fn::ImportValue: !Sub "${ProjectName}-MSK-Client-SG"
+          Description: MongoDB from ECS tasks
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: All outbound traffic
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-docdb-sg"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # DocumentDB Parameter Group
+  DocumentDBParameterGroup:
+    Type: AWS::DocDB::DBClusterParameterGroup
+    Properties:
+      Name: !Sub "${ProjectName}-docdb-params"
+      Description: Parameter group for performance testing
+      Family: docdb5.0
+      Parameters:
+        tls: "disabled"
+        ttl_monitor: "enabled"
+        audit_logs: "disabled"
+        profiler: "disabled"
+        profiler_threshold_ms: "100"
+        profiler_sample_rate: "1.0"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-docdb-params"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # DocumentDB Cluster
+  DocumentDBCluster:
+    Type: AWS::DocDB::DBCluster
+    DeletionPolicy: Delete
+    Properties:
+      DBClusterIdentifier: !Sub "${ProjectName}-docdb-cluster"
+      MasterUsername: !Ref MasterUsername
+      MasterUserPassword: !Ref MasterUserPassword
+      Engine: docdb
+      EngineVersion: "5.0.0"
+      Port: 27017
+      DBSubnetGroupName: !Ref DocumentDBSubnetGroup
+      VpcSecurityGroupIds:
+        - !Ref DocumentDBSecurityGroup
+      DBClusterParameterGroupName: !Ref DocumentDBParameterGroup
+      BackupRetentionPeriod: 1
+      PreferredBackupWindow: "03:00-04:00"
+      PreferredMaintenanceWindow: "sun:04:00-sun:05:00"
+      StorageEncrypted: true
+      KmsKeyId: alias/aws/rds
+      DeletionProtection: false
+      EnableCloudwatchLogsExports:
+        - audit
+        - profiler
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-docdb-cluster"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # DocumentDB Instance
+  DocumentDBInstance:
+    Type: AWS::DocDB::DBInstance
+    Properties:
+      DBInstanceIdentifier: !Sub "${ProjectName}-docdb-instance"
+      DBClusterIdentifier: !Ref DocumentDBCluster
+      DBInstanceClass: db.t3.medium
+      Engine: docdb
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-docdb-instance"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # CloudWatch Log Groups
+  DocumentDBAuditLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/docdb/${ProjectName}-cluster/audit"
+      RetentionInDays: 3
+
+  DocumentDBProfilerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/docdb/${ProjectName}-cluster/profiler"
+      RetentionInDays: 3
+
+  # IAM Role for DocumentDB access
+  DocumentDBAccessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-docdb-access-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: DocumentDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - rds:DescribeDBClusters
+                  - rds:DescribeDBInstances
+                  - rds:DescribeDBSubnetGroups
+                  - rds:ListTagsForResource
+                Resource: 
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster:${DocumentDBCluster}"
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:${DocumentDBInstance}"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource: "*"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+Outputs:
+  DocumentDBClusterEndpoint:
+    Description: DocumentDB cluster endpoint
+    Value: !GetAtt DocumentDBCluster.Endpoint
+    Export:
+      Name: !Sub "${ProjectName}-DocumentDB-Endpoint"
+
+  DocumentDBClusterPort:
+    Description: DocumentDB cluster port
+    Value: !GetAtt DocumentDBCluster.Port
+    Export:
+      Name: !Sub "${ProjectName}-DocumentDB-Port"
+
+  DocumentDBClusterIdentifier:
+    Description: DocumentDB cluster identifier
+    Value: !Ref DocumentDBCluster
+    Export:
+      Name: !Sub "${ProjectName}-DocumentDB-Cluster-ID"
+
+  DocumentDBConnectionString:
+    Description: DocumentDB connection string template
+    Value: !Sub "mongodb://${MasterUsername}:${MasterUserPassword}@${DocumentDBCluster.Endpoint}:${DocumentDBCluster.Port}/?ssl=false&replicaSet=rs0&readPreference=secondaryPreferred&retryWrites=false"
+    Export:
+      Name: !Sub "${ProjectName}-DocumentDB-Connection-String"
+
+  DocumentDBAccessRoleArn:
+    Description: ARN of the IAM role for DocumentDB access
+    Value: !GetAtt DocumentDBAccessRole.Arn
+    Export:
+      Name: !Sub "${ProjectName}-DocumentDB-Access-Role-ARN"

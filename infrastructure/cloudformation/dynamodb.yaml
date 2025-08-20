@@ -1,0 +1,188 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'DynamoDB table for AWS Performance Evaluation Framework'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Description: Name of the project (used for resource naming)
+    Default: aws-perf-eval
+
+Resources:
+  # DynamoDB Table
+  PerformanceTestTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${ProjectName}-performance-test-table"
+      BillingMode: ON_DEMAND
+      AttributeDefinitions:
+        - AttributeName: document_id
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: S
+        - AttributeName: category
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+      KeySchema:
+        - AttributeName: document_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: timestamp-index
+          KeySchema:
+            - AttributeName: timestamp
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+        - IndexName: category-status-index
+          KeySchema:
+            - AttributeName: category
+              KeyType: HASH
+            - AttributeName: status
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: status-timestamp-index
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: timestamp
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: false
+      SSESpecification:
+        SSEEnabled: true
+        KMSMasterKeyId: alias/aws/dynamodb
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-performance-test-table"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # IAM Role for DynamoDB access
+  DynamoDBAccessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-dynamodb-access-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:DescribeTable
+                  - dynamodb:DescribeStream
+                  - dynamodb:GetRecords
+                  - dynamodb:GetShardIterator
+                  - dynamodb:ListStreams
+                Resource: 
+                  - !GetAtt PerformanceTestTable.Arn
+                  - !Sub "${PerformanceTestTable.Arn}/*"
+                  - !GetAtt PerformanceTestTable.StreamArn
+              - Effect: Allow
+                Action:
+                  - dynamodb:ListTables
+                  - dynamodb:DescribeTimeToLive
+                Resource: "*"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # CloudWatch Alarms for monitoring
+  DynamoDBReadThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-dynamodb-read-throttle"
+      AlarmDescription: "DynamoDB read throttle alarm"
+      MetricName: ReadThrottledEvents
+      Namespace: AWS/DynamoDB
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: TableName
+          Value: !Ref PerformanceTestTable
+      TreatMissingData: notBreaching
+
+  DynamoDBWriteThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-dynamodb-write-throttle"
+      AlarmDescription: "DynamoDB write throttle alarm"
+      MetricName: WriteThrottledEvents
+      Namespace: AWS/DynamoDB
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: TableName
+          Value: !Ref PerformanceTestTable
+      TreatMissingData: notBreaching
+
+Outputs:
+  DynamoDBTableName:
+    Description: Name of the DynamoDB table
+    Value: !Ref PerformanceTestTable
+    Export:
+      Name: !Sub "${ProjectName}-DynamoDB-Table-Name"
+
+  DynamoDBTableArn:
+    Description: ARN of the DynamoDB table
+    Value: !GetAtt PerformanceTestTable.Arn
+    Export:
+      Name: !Sub "${ProjectName}-DynamoDB-Table-ARN"
+
+  DynamoDBStreamArn:
+    Description: ARN of the DynamoDB stream
+    Value: !GetAtt PerformanceTestTable.StreamArn
+    Export:
+      Name: !Sub "${ProjectName}-DynamoDB-Stream-ARN"
+
+  DynamoDBAccessRoleArn:
+    Description: ARN of the IAM role for DynamoDB access
+    Value: !GetAtt DynamoDBAccessRole.Arn
+    Export:
+      Name: !Sub "${ProjectName}-DynamoDB-Access-Role-ARN"
+
+  DynamoDBTimestampIndexName:
+    Description: Name of the timestamp GSI
+    Value: timestamp-index
+    Export:
+      Name: !Sub "${ProjectName}-DynamoDB-Timestamp-Index"
+
+  DynamoDBCategoryStatusIndexName:
+    Description: Name of the category-status GSI
+    Value: category-status-index
+    Export:
+      Name: !Sub "${ProjectName}-DynamoDB-Category-Status-Index"
+
+  DynamoDBStatusTimestampIndexName:
+    Description: Name of the status-timestamp GSI
+    Value: status-timestamp-index
+    Export:
+      Name: !Sub "${ProjectName}-DynamoDB-Status-Timestamp-Index"

@@ -1,0 +1,229 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'MSK cluster for AWS Performance Evaluation Framework'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Description: Name of the project (used for resource naming)
+    Default: aws-perf-eval
+
+Resources:
+  # MSK Cluster Configuration
+  MSKClusterConfiguration:
+    Type: AWS::MSK::Configuration
+    Properties:
+      Name: !Sub "${ProjectName}-msk-config"
+      Description: Configuration for performance testing MSK cluster
+      KafkaVersionsList:
+        - "2.8.1"
+      ServerProperties: |
+        auto.create.topics.enable=true
+        default.replication.factor=2
+        min.insync.replicas=1
+        num.partitions=3
+        log.retention.hours=24
+        log.retention.bytes=1073741824
+        log.segment.bytes=1073741824
+        num.network.threads=8
+        num.io.threads=16
+        socket.send.buffer.bytes=102400
+        socket.receive.buffer.bytes=102400
+        socket.request.max.bytes=104857600
+        num.replica.fetchers=4
+        replica.fetch.max.bytes=1048576
+        fetch.purgatory.purge.interval.requests=1000
+        producer.purgatory.purge.interval.requests=1000
+
+  # Security Group for MSK
+  MSKSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for MSK cluster
+      VpcId:
+        Fn::ImportValue: !Sub "${ProjectName}-VPC-ID"
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 9092
+          ToPort: 9092
+          SourceSecurityGroupId: !Ref MSKClientSecurityGroup
+          Description: Kafka from ECS tasks
+        - IpProtocol: tcp
+          FromPort: 9094
+          ToPort: 9094
+          SourceSecurityGroupId: !Ref MSKClientSecurityGroup
+          Description: Kafka TLS from ECS tasks
+        - IpProtocol: tcp
+          FromPort: 2181
+          ToPort: 2181
+          SourceSecurityGroupId: !Ref MSKClientSecurityGroup
+          Description: Zookeeper from ECS tasks
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: All outbound traffic
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-msk-sg"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # Security Group for MSK Clients (ECS tasks)
+  MSKClientSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for MSK clients (ECS tasks)
+      VpcId:
+        Fn::ImportValue: !Sub "${ProjectName}-VPC-ID"
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: All outbound traffic
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-msk-client-sg"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # CloudWatch Log Group for MSK
+  MSKLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/msk/${ProjectName}-cluster"
+      RetentionInDays: 7
+
+  # MSK Cluster
+  MSKCluster:
+    Type: AWS::MSK::Cluster
+    Properties:
+      ClusterName: !Sub "${ProjectName}-cluster"
+      KafkaVersion: "2.8.1"
+      NumberOfBrokerNodes: 2
+      ConfigurationInfo:
+        Arn: !Ref MSKClusterConfiguration
+        Revision: 1
+      BrokerNodeGroupInfo:
+        InstanceType: kafka.t3.small
+        ClientSubnets:
+          - Fn::ImportValue: !Sub "${ProjectName}-Private-Subnet-1"
+          - Fn::ImportValue: !Sub "${ProjectName}-Private-Subnet-2"
+        SecurityGroups:
+          - !Ref MSKSecurityGroup
+        StorageInfo:
+          EBSStorageInfo:
+            VolumeSize: 10
+            ProvisionedThroughput:
+              Enabled: false
+      EncryptionInfo:
+        EncryptionInTransit:
+          ClientBroker: TLS_PLAINTEXT
+          InCluster: true
+        EncryptionAtRest:
+          DataVolumeKMSKeyId: alias/aws/kafka
+      EnhancedMonitoring: PER_TOPIC_PER_BROKER
+      OpenMonitoring:
+        Prometheus:
+          JmxExporter:
+            EnabledInBroker: false
+          NodeExporter:
+            EnabledInBroker: false
+      LoggingInfo:
+        BrokerLogs:
+          CloudWatchLogs:
+            Enabled: true
+            LogGroup: !Ref MSKLogGroup
+          Firehose:
+            Enabled: false
+          S3:
+            Enabled: false
+      ClientAuthentication:
+        Unauthenticated:
+          Enabled: true
+        Tls:
+          Enabled: false
+        Sasl:
+          Scram:
+            Enabled: false
+          Iam:
+            Enabled: false
+      Tags:
+        Project: !Ref ProjectName
+
+  # IAM Role for MSK operations (used by ECS tasks)
+  MSKAccessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-msk-access-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: MSKAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kafka:DescribeCluster
+                  - kafka:DescribeClusterV2
+                  - kafka:GetBootstrapBrokers
+                  - kafka:ListClusters
+                  - kafka:ListClustersV2
+                  - kafka:ListNodes
+                Resource: !Ref MSKCluster
+              - Effect: Allow
+                Action:
+                  - kafka-cluster:Connect
+                  - kafka-cluster:AlterCluster
+                  - kafka-cluster:DescribeCluster
+                Resource: !Sub "${MSKCluster}/*"
+              - Effect: Allow
+                Action:
+                  - kafka-cluster:*Topic*
+                  - kafka-cluster:WriteData
+                  - kafka-cluster:ReadData
+                Resource: !Sub "${MSKCluster}/topic/*"
+              - Effect: Allow
+                Action:
+                  - kafka-cluster:AlterGroup
+                  - kafka-cluster:DescribeGroup
+                Resource: !Sub "${MSKCluster}/group/*"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+Outputs:
+  MSKClusterArn:
+    Description: ARN of the MSK cluster
+    Value: !Ref MSKCluster
+    Export:
+      Name: !Sub "${ProjectName}-MSK-Cluster-ARN"
+
+  MSKBootstrapServers:
+    Description: Bootstrap servers for the MSK cluster
+    Value: !GetAtt MSKCluster.BootstrapBrokerString
+    Export:
+      Name: !Sub "${ProjectName}-MSK-Bootstrap-Servers"
+
+  MSKZookeeperConnection:
+    Description: Zookeeper connection string
+    Value: !GetAtt MSKCluster.ZookeeperConnectString
+    Export:
+      Name: !Sub "${ProjectName}-MSK-Zookeeper-Connection"
+
+  MSKClientSecurityGroup:
+    Description: Security group for MSK clients
+    Value: !Ref MSKClientSecurityGroup
+    Export:
+      Name: !Sub "${ProjectName}-MSK-Client-SG"
+
+  MSKAccessRoleArn:
+    Description: ARN of the IAM role for MSK access
+    Value: !GetAtt MSKAccessRole.Arn
+    Export:
+      Name: !Sub "${ProjectName}-MSK-Access-Role-ARN"
